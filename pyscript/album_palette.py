@@ -11,31 +11,42 @@ def _cover_url(content_id):
 
 @pyscript_executor
 def _compute(url, n):
+    """Return up to n [hue, saturation, brightness] colors that are really in the cover,
+    ordered by how much of the artwork they cover (weighted towards colorful ones)."""
     from io import BytesIO
     from urllib.request import Request, urlopen
     from PIL import Image
     req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
     img = Image.open(BytesIO(urlopen(req, timeout=10).read())).convert("RGB")
-    img.thumbnail((100, 100))
-    q = img.quantize(colors=16, method=Image.MEDIANCUT)
+    img.thumbnail((64, 64))
+    total = img.width * img.height
+    q = img.quantize(colors=12, method=Image.MEDIANCUT)
     pal = q.getpalette()
     cols = []
-    for count, idx in sorted(q.getcolors(), reverse=True):
+    for count, idx in q.getcolors():
         r, g, b = pal[idx * 3: idx * 3 + 3]
-        cols.append((count, *colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)))
+        h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        cols.append((count / total, h, s, v))
+
+    def hue_gap(a, b):
+        d = abs(a - b)
+        return min(d, 1 - d)
+
+    chromatic = [c for c in cols if c[0] >= 0.02 and c[2] >= 0.2 and c[3] >= 0.2]
+    chromatic.sort(key=lambda c: c[0] * (0.35 + c[2]), reverse=True)
     out = []
-    for min_s, min_v in ((0.35, 0.35), (0.2, 0.25), (0.08, 0.15)):
-        for count, h, s, v in cols:
-            if s < min_s or v < min_v:
-                continue
-            if any(min(abs(h - o), 1 - abs(h - o)) < 0.06 for o, _ in out):
-                continue
-            out.append((h, s))
-            if len(out) == n:
-                break
+    for share, h, s, v in chromatic:
+        if any(hue_gap(h, o[0]) < 0.05 for o in out):
+            continue
+        out.append((h, s, v))
         if len(out) == n:
             break
-    return [[round(h * 360), round(max(s, 0.6) * 100)] for h, s in out]
+    if not out:  # black / white / grey artwork: use what is actually there
+        cols.sort(reverse=True)
+        out = [(h, s, v) for _, h, s, v in cols[:2]]
+    return [[round(h * 360) % 360,
+             round(min(1.0, s * 1.1) * 100),
+             round(min(100, max(35, v * 110)))] for h, s, v in out]
 
 @service(supports_response="only")
 async def album_palette(entity_id="media_player.living_room_tv", count=5):
