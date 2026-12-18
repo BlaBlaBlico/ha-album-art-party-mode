@@ -10,6 +10,32 @@ def _cover_url(content_id):
     return json.loads(urlopen(req, timeout=10).read()).get("thumbnail_url")
 
 @pyscript_executor
+def _itunes_cover(title, artist):
+    """Cover art (600 px) of the matching track from the iTunes Search API, or None."""
+    import json, re
+    from urllib.parse import quote_plus
+    from urllib.request import Request, urlopen
+
+    def norm(text):
+        text = re.sub(r"[\(\[].*?[\)\]]", "", (text or "").lower())
+        return re.sub(r"[^a-z0-9]+", "", text)
+
+    url = ("https://itunes.apple.com/search?term=%s&media=music&entity=song&limit=10"
+           % quote_plus("%s %s" % (artist, title)))
+    data = json.loads(urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10).read())
+    t, a = norm(title), norm(artist)
+    for item in data.get("results", []):
+        art = item.get("artworkUrl100")
+        if not art:
+            continue
+        it, ia = norm(item.get("trackName")), norm(item.get("artistName"))
+        same_title = it == t or (min(len(it), len(t)) >= 4 and (it.startswith(t) or t.startswith(it)))
+        same_artist = (not a) or a in ia or ia in a
+        if same_title and same_artist:
+            return art.replace("100x100bb", "600x600bb")
+    return None
+
+@pyscript_executor
 def _compute(url, n):
     """Return up to n [hue, saturation, brightness] colors that are really in the cover,
     ordered by how much of the artwork they cover (weighted towards colorful ones)."""
@@ -43,7 +69,7 @@ def _compute(url, n):
             break
     if not out:  # black / white / grey artwork: use what is actually there
         cols.sort(reverse=True)
-        out = [(h, s, v) for _, h, s, v in cols[:2]]
+        out = [(h, s, v) for _, h, s, v in cols[:1]]
     return [[round(h * 360) % 360,
              round(min(1.0, s * 1.1) * 100),
              round(min(100, max(35, v * 110)))] for h, s, v in out]
@@ -58,6 +84,14 @@ async def album_palette(entity_id="media_player.living_room_tv", count=5):
             url = _cover_url(cid)
         except Exception as e:
             log.warning("album_palette: oembed failed: %s", e)
+    if not url:
+        title = (attrs.get("media_title") or "").strip()
+        artist = (attrs.get("media_artist") or "").split("\u2022")[0].split(",")[0].strip()
+        if title:
+            try:
+                url = _itunes_cover(title, artist)
+            except Exception as e:
+                log.warning("album_palette: itunes cover failed: %s", type(e).__name__)
     if not url and attrs.get("entity_picture"):
         url = "http://localhost:8123" + attrs["entity_picture"]
     if not url:
@@ -171,7 +205,7 @@ async def track_bpm(entity_id="media_player.living_room_tv"):
     attrs = state.getattr(entity_id)
     key = state.get("input_text.getsongbpm_api_key")
     title = (attrs.get("media_title") or "").strip()
-    artist = (attrs.get("media_artist") or "").split(",")[0].strip()
+    artist = (attrs.get("media_artist") or "").split("\u2022")[0].split(",")[0].strip()
     if not title:
         return {"bpm": 0, "source": "none"}
     bpm = 0
